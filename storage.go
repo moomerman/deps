@@ -57,8 +57,58 @@ type Dependency struct {
 }
 
 type CheckResult struct {
-	Status    string // "ok", "missing", "update_available"
-	LatestSHA string // populated when Status == "update_available"
+	Status       string // "ok", "missing", "out_of_sync", "update_available"
+	LatestSHA    string // populated when Status == "update_available"
+	InstalledSHA string // populated when Status == "out_of_sync" ("" if unknown)
+}
+
+// installedMarker is a file written into each dependency directory recording
+// the commit SHA that was extracted there, so we can tell when the lock file
+// has moved on (e.g. after pulling a change to .deps.lock).
+const installedMarker = ".deps-sha"
+
+// installedSHA returns the commit SHA installed on disk for repoURL, or ""
+// if the dependency is missing or was installed before markers existed.
+func installedSHA(repoURL string) string {
+	data, err := os.ReadFile(filepath.Join(getDepPath(repoURL), installedMarker))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// isInstalled reports whether the version on disk matches the lock file pin.
+func isInstalled(repoURL string, dep Dependency) bool {
+	return installedSHA(repoURL) == dep.SHA
+}
+
+// installPinned downloads the exact commit pinned in the lock file and
+// verifies it against the recorded hash (if any). It returns the tarball hash.
+func installPinned(repoURL string, dep Dependency) (string, error) {
+	owner, repo, err := parseGitHubURL(repoURL)
+	if err != nil {
+		return "", fmt.Errorf("parsing URL: %v", err)
+	}
+
+	hash, err := downloadRepo(owner, repo, dep.SHA, repoURL)
+	if err != nil {
+		return "", fmt.Errorf("downloading: %v", err)
+	}
+
+	if dep.Hash != "" && hash != dep.Hash {
+		// Hash mismatch — remove the downloaded content
+		os.RemoveAll(getDepPath(repoURL))
+		return "", fmt.Errorf("hash mismatch (expected %s, got %s)", shortHash(dep.Hash), shortHash(hash))
+	}
+
+	return hash, nil
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
 }
 
 func loadLockFile() *LockFile {
@@ -99,6 +149,11 @@ func checkDependency(repoURL string, dep Dependency) (CheckResult, error) {
 		return CheckResult{Status: "missing"}, nil
 	}
 
+	// Check that what's on disk is the version pinned in the lock file
+	if installed := installedSHA(repoURL); installed != dep.SHA {
+		return CheckResult{Status: "out_of_sync", InstalledSHA: installed}, nil
+	}
+
 	// Resolve the current SHA for the tracked ref to detect updates
 	owner, repo, err := parseGitHubURL(repoURL)
 	if err != nil {
@@ -132,7 +187,26 @@ func updateDependency(repoURL string, dep Dependency, lockFile *LockFile) bool {
 	}
 
 	if currentSHA == dep.SHA {
-		fmt.Printf("%s %s@%s (%s) - no update available\n", colorize(colorGreen, "✓"), repoURL, dep.Ref, dep.SHA[:8])
+		if isInstalled(repoURL, dep) {
+			fmt.Printf("%s %s@%s (%s) - no update available\n", colorize(colorGreen, "✓"), repoURL, dep.Ref, dep.SHA[:8])
+			return false
+		}
+
+		// The lock file is current but the copy on disk isn't (e.g. the lock
+		// file was updated by a pull) — bring the install in line with it.
+		fmt.Printf("Installing %s@%s (%s)...\n", repoURL, dep.Ref, dep.SHA[:8])
+		hash, err := installPinned(repoURL, dep)
+		if err != nil {
+			fmt.Printf("%s %s: %v\n", colorize(colorRed, "✗"), repoURL, err)
+			return false
+		}
+		fmt.Printf("%s Installed %s@%s (%s)\n", colorize(colorGreen, "✓"), repoURL, dep.Ref, dep.SHA[:8])
+
+		if dep.Hash == "" {
+			dep.Hash = hash
+			lockFile.Dependencies[repoURL] = dep
+			return true
+		}
 		return false
 	}
 
@@ -190,6 +264,13 @@ func downloadRepo(owner, repo, sha, repoURL string) (string, error) {
 	}
 
 	hash := hex.EncodeToString(hasher.Sum(nil))
+
+	// Record which commit is now on disk. Written last, so an interrupted
+	// extraction is never mistaken for a complete install.
+	err = os.WriteFile(filepath.Join(depPath, installedMarker), []byte(sha+"\n"), 0644)
+	if err != nil {
+		return "", err
+	}
 
 	fmt.Printf("Downloaded to %s\n", depPath)
 	return hash, nil

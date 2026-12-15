@@ -603,6 +603,7 @@ func TestCheckDependency_OK(t *testing.T) {
 	os.MkdirAll(depPath, 0755)
 
 	sha := "abc123def456abc123def456abc123def456abc1"
+	os.WriteFile(filepath.Join(depPath, installedMarker), []byte(sha+"\n"), 0644)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/testowner/testrepo/branches/main", func(w http.ResponseWriter, r *http.Request) {
@@ -642,6 +643,7 @@ func TestCheckDependency_UpdateAvailable(t *testing.T) {
 
 	oldSHA := "abc123def456abc123def456abc123def456abc1"
 	newSHA := "def456abc123def456abc123def456abc123def4"
+	os.WriteFile(filepath.Join(depPath, installedMarker), []byte(oldSHA+"\n"), 0644)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/testowner/testrepo/branches/main", func(w http.ResponseWriter, r *http.Request) {
@@ -708,5 +710,180 @@ func TestHashVerification_TarballIntegrity(t *testing.T) {
 	gotHash := hex.EncodeToString(hasher.Sum(nil))
 	if gotHash != expectedHash {
 		t.Errorf("hash = %q, want %q", gotHash, expectedHash)
+	}
+}
+
+// --- Lock file / installed version sync tests ---
+
+// serveTarballs starts a fake GitHub API serving one tarball per SHA (each
+// containing a VERSION file with the SHA) and a "main" branch at headSHA.
+func serveTarballs(t *testing.T, headSHA string, shas ...string) map[string]string {
+	t.Helper()
+
+	hashes := make(map[string]string)
+	mux := http.NewServeMux()
+	for _, sha := range shas {
+		data := makeTarGz(t, "testrepo-"+sha[:7]+"/", map[string]string{"VERSION": sha}).Bytes()
+		sum := sha256.Sum256(data)
+		hashes[sha] = hex.EncodeToString(sum[:])
+		mux.HandleFunc("/repos/testowner/testrepo/tarball/"+sha, func(w http.ResponseWriter, r *http.Request) {
+			w.Write(data)
+		})
+	}
+	mux.HandleFunc("/repos/testowner/testrepo/branches/main", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"commit":{"sha":"%s"}}`, headSHA)
+	})
+
+	srv := httptest.NewServer(mux)
+	origClient, origBase := httpClient, githubAPIBaseURL
+	httpClient, githubAPIBaseURL = srv.Client(), srv.URL
+	t.Cleanup(func() {
+		httpClient, githubAPIBaseURL = origClient, origBase
+		srv.Close()
+	})
+	return hashes
+}
+
+func installedVersionFile(t *testing.T, repoURL string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(getDepPath(repoURL), "VERSION"))
+	if err != nil {
+		t.Fatalf("reading installed VERSION: %v", err)
+	}
+	return string(data)
+}
+
+const (
+	testRepoURL = "github.com/testowner/testrepo"
+	testOldSHA  = "abc123def456abc123def456abc123def456abc1"
+	testNewSHA  = "def456abc123def456abc123def456abc123def4"
+)
+
+func TestDownloadRepo_RecordsInstalledSHA(t *testing.T) {
+	defer withTempDir(t)()
+	serveTarballs(t, testOldSHA, testOldSHA)
+
+	if got := installedSHA(testRepoURL); got != "" {
+		t.Fatalf("installedSHA before download = %q, want empty", got)
+	}
+	if _, err := downloadRepo("testowner", "testrepo", testOldSHA, testRepoURL); err != nil {
+		t.Fatalf("downloadRepo error: %v", err)
+	}
+	if got := installedSHA(testRepoURL); got != testOldSHA {
+		t.Errorf("installedSHA = %q, want %q", got, testOldSHA)
+	}
+}
+
+func TestCheckDependency_OutOfSync(t *testing.T) {
+	defer withTempDir(t)()
+	serveTarballs(t, testNewSHA, testOldSHA)
+
+	if _, err := downloadRepo("testowner", "testrepo", testOldSHA, testRepoURL); err != nil {
+		t.Fatalf("downloadRepo error: %v", err)
+	}
+
+	// Lock file now pins a different commit than the one on disk.
+	result, err := checkDependency(testRepoURL, Dependency{Ref: "main", SHA: testNewSHA})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Status != "out_of_sync" || result.InstalledSHA != testOldSHA {
+		t.Errorf("result = %+v, want out_of_sync with installed %s", result, testOldSHA)
+	}
+}
+
+func TestCheckDependency_NoMarkerIsOutOfSync(t *testing.T) {
+	defer withTempDir(t)()
+	os.MkdirAll(getDepPath(testRepoURL), 0755)
+
+	result, err := checkDependency(testRepoURL, Dependency{Ref: "main", SHA: testOldSHA})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Status != "out_of_sync" || result.InstalledSHA != "" {
+		t.Errorf("result = %+v, want out_of_sync with unknown installed version", result)
+	}
+}
+
+func TestInstall_ReinstallsWhenLockFilePinChanges(t *testing.T) {
+	defer withTempDir(t)()
+	hashes := serveTarballs(t, testNewSHA, testOldSHA, testNewSHA)
+
+	lock := &LockFile{Dependencies: map[string]Dependency{
+		testRepoURL: {Ref: "main", SHA: testOldSHA, Hash: hashes[testOldSHA]},
+	}}
+	saveLockFile(lock)
+	handleInstall()
+	if got := installedVersionFile(t, testRepoURL); got != testOldSHA {
+		t.Fatalf("installed version = %q, want %q", got, testOldSHA)
+	}
+
+	// Simulate pulling a commit that bumps the pin in .deps.lock.
+	lock.Dependencies[testRepoURL] = Dependency{Ref: "main", SHA: testNewSHA, Hash: hashes[testNewSHA]}
+	saveLockFile(lock)
+	handleInstall()
+
+	if got := installedVersionFile(t, testRepoURL); got != testNewSHA {
+		t.Errorf("installed version = %q, want %q", got, testNewSHA)
+	}
+	if got := installedSHA(testRepoURL); got != testNewSHA {
+		t.Errorf("installedSHA = %q, want %q", got, testNewSHA)
+	}
+}
+
+func TestInstall_SkipsDownloadWhenInSync(t *testing.T) {
+	defer withTempDir(t)()
+	hashes := serveTarballs(t, testOldSHA, testOldSHA)
+
+	saveLockFile(&LockFile{Dependencies: map[string]Dependency{
+		testRepoURL: {Ref: "main", SHA: testOldSHA, Hash: hashes[testOldSHA]},
+	}})
+	handleInstall()
+
+	// A local edit survives a second install, proving nothing was re-extracted.
+	versionPath := filepath.Join(getDepPath(testRepoURL), "VERSION")
+	os.WriteFile(versionPath, []byte("local edit"), 0644)
+	handleInstall()
+
+	if got := installedVersionFile(t, testRepoURL); got != "local edit" {
+		t.Errorf("dependency was re-extracted; VERSION = %q", got)
+	}
+}
+
+func TestInstall_HashMismatchLeavesNothingInstalled(t *testing.T) {
+	defer withTempDir(t)()
+	serveTarballs(t, testOldSHA, testOldSHA)
+
+	saveLockFile(&LockFile{Dependencies: map[string]Dependency{
+		testRepoURL: {Ref: "main", SHA: testOldSHA, Hash: "0000000000000000000000000000000000000000000000000000000000000000"},
+	}})
+	handleInstall()
+
+	if _, err := os.Stat(getDepPath(testRepoURL)); !os.IsNotExist(err) {
+		t.Errorf("dependency directory should have been removed after hash mismatch")
+	}
+}
+
+func TestUpdate_SyncsInstallWhenLockFileAlreadyCurrent(t *testing.T) {
+	defer withTempDir(t)()
+	hashes := serveTarballs(t, testNewSHA, testOldSHA, testNewSHA)
+
+	if _, err := downloadRepo("testowner", "testrepo", testOldSHA, testRepoURL); err != nil {
+		t.Fatalf("downloadRepo error: %v", err)
+	}
+
+	// The pulled lock file already points at the latest commit of the ref,
+	// but the old commit is still what's on disk.
+	lock := &LockFile{Dependencies: map[string]Dependency{
+		testRepoURL: {Ref: "main", SHA: testNewSHA, Hash: hashes[testNewSHA]},
+	}}
+	saveLockFile(lock)
+	handleUpdate("")
+
+	if got := installedVersionFile(t, testRepoURL); got != testNewSHA {
+		t.Errorf("installed version = %q, want %q", got, testNewSHA)
+	}
+	if got := loadLockFile().Dependencies[testRepoURL]; got != lock.Dependencies[testRepoURL] {
+		t.Errorf("lock file entry changed: %+v", got)
 	}
 }

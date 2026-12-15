@@ -61,6 +61,10 @@ your-project/
 
 Add `.deps/` to your `.gitignore`. Keep `.deps.lock` in version control.
 
+Each installed dependency contains a `.deps-sha` file recording the commit that is on disk. `deps install` compares it with `.deps.lock`, so after pulling a change to the lock file, `deps install` (or `deps update`) re-downloads any dependency whose pin has changed. `deps check` reports these as out of sync.
+
+Dependencies installed before v1.2.0 have no `.deps-sha` file and will be re-downloaded once by the next `deps install`.
+
 ## Lock file format
 
 ```json

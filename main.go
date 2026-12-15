@@ -50,7 +50,7 @@ func showUsage() {
 	fmt.Println("Usage:")
 	fmt.Println("  deps get github.com/user/repo[@ref]   Add a dependency")
 	fmt.Println("  deps check                            Check dependency status")
-	fmt.Println("  deps install                          Install missing dependencies")
+	fmt.Println("  deps install                          Install dependencies from lock file")
 	fmt.Println("  deps update [github.com/user/repo]    Update dependencies")
 	fmt.Println("  deps version                          Show version")
 	fmt.Println("  deps help                             Show this help")
@@ -142,6 +142,13 @@ func handleCheck() {
 		case "missing":
 			fmt.Printf("%s %s: MISSING - run 'deps install'\n", colorize(colorRed, "✗"), repoURL)
 			allGood = false
+		case "out_of_sync":
+			installed := "unknown version"
+			if len(result.InstalledSHA) >= 8 {
+				installed = result.InstalledSHA[:8]
+			}
+			fmt.Printf("%s %s: OUT OF SYNC (installed %s, locked %s) - run 'deps install'\n", colorize(colorRed, "✗"), repoURL, installed, dep.SHA[:8])
+			allGood = false
 		case "update_available":
 			fmt.Printf("%s %s@%s — update available (%s → %s)\n", colorize(colorYellow, "⬆"), repoURL, dep.Ref, dep.SHA[:8], result.LatestSHA[:8])
 		}
@@ -167,36 +174,21 @@ func handleInstall() {
 	lockFileUpdated := false
 
 	for repoURL, dep := range lockFile.Dependencies {
-		// Use a lightweight check (directory existence only) for install
-		depPath := getDepPath(repoURL)
-		if _, err := os.Stat(depPath); err == nil {
+		// Offline check: is the commit pinned in the lock file the one on disk?
+		if isInstalled(repoURL, dep) {
 			fmt.Printf("%s %s@%s (%s) - already installed\n", colorize(colorGreen, "✓"), repoURL, dep.Ref, dep.SHA[:8])
 			continue
 		}
 
 		fmt.Printf("Installing %s@%s (%s)...\n", repoURL, dep.Ref, dep.SHA[:8])
 
-		owner, repo, err := parseGitHubURL(repoURL)
+		hash, err := installPinned(repoURL, dep)
 		if err != nil {
-			fmt.Printf("%s Error parsing URL %s: %v\n", colorize(colorRed, "✗"), repoURL, err)
+			fmt.Printf("%s %s: %v\n", colorize(colorRed, "✗"), repoURL, err)
 			continue
 		}
 
-		hash, err := downloadRepo(owner, repo, dep.SHA, repoURL)
-		if err != nil {
-			fmt.Printf("%s Error downloading %s: %v\n", colorize(colorRed, "✗"), repoURL, err)
-			continue
-		}
-
-		// Verify hash if one is recorded in the lock file
-		if dep.Hash != "" {
-			if hash != dep.Hash {
-				// Hash mismatch — remove the downloaded content
-				os.RemoveAll(depPath)
-				fmt.Printf("%s %s: hash mismatch (expected %s, got %s)\n", colorize(colorRed, "✗"), repoURL, dep.Hash[:12], hash[:12])
-				continue
-			}
-		} else {
+		if dep.Hash == "" {
 			// No hash in lock file — record the one we just computed
 			dep.Hash = hash
 			lockFile.Dependencies[repoURL] = dep
